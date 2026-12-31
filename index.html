@@ -6,8 +6,8 @@
 <script>
 /* 家庭镜像版（GitHub Pages）：始终以本机模式运行，不向 WorkBuddy 云端发起登录/同步请求 */
 try{localStorage.setItem('peidu_local_mode','1');}catch(e){}
-window.__PEIDU_PASS_HASH='8765bfc6a111dc7d2bb7e25afffef6f87ce5789cf14757f1b1c40dcd14bfc88b';
-try{if(localStorage.getItem('peidu_family_ok')==='8765bfc6a111dc7d2bb7e25afffef6f87ce5789cf14757f1b1c40dcd14bfc88b')document.documentElement.className+=' fg-ok';}catch(e){}
+window.__PEIDU_PASS_HASH='1611bd728cd59c43609e4eb048bda8876ead73a4fd4b4af9fa88cc07c94363a7';
+try{if(localStorage.getItem('peidu_family_ok')==='1611bd728cd59c43609e4eb048bda8876ead73a4fd4b4af9fa88cc07c94363a7')document.documentElement.className+=' fg-ok';}catch(e){}
 </script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>孕读陪伴 · 胎教朗读工作台</title>
@@ -4760,9 +4760,10 @@ function scheduleSyncPush(){
 function openSync(){
   var code=getSyncCode(),fam=familySyncCode(),body='';
   if(LOCAL_MODE){
-    body+='<div style="padding:12px;border-radius:10px;background:#fff6e8;color:#8a5a12;font-size:13px;line-height:1.8">当前为<b>家庭镜像版（本机模式）</b>：不连接任何云端服务、不消耗资源点，数据只保存在这台设备。</div>'+
+    body+='<div style="padding:12px;border-radius:10px;background:#fff6e8;color:#8a5a12;font-size:13px;line-height:1.8">当前为<b>家庭镜像版（本机模式）</b>：不连接 WorkBuddy 云端、不消耗资源点，数据保存在这台设备。</div>'+
+      gistSyncHtml()+
       syncPackHtml()+
-      '<div class="tiny" style="margin-top:14px;line-height:1.8">换设备或给家人同步进度：用上面的「同步包」；完整备份可用页面里的「导出备份 / 导入备份」。</div>';
+      '<div class="tiny" style="margin-top:14px;line-height:1.8">完整备份可用页面里的「导出备份 / 导入备份」。</div>';
     openModal('跨设备同步',body,'关闭',function(){closeModal();});
     return;
   }
@@ -5484,7 +5485,7 @@ setTimeout(function(){
 </script>
 <script>
 (function(){
-  var HASH='8765bfc6a111dc7d2bb7e25afffef6f87ce5789cf14757f1b1c40dcd14bfc88b', SALT='4e7da9c9a9ae7c3a';
+  var HASH='1611bd728cd59c43609e4eb048bda8876ead73a4fd4b4af9fa88cc07c94363a7', SALT='fce7ef0d6ea46d1b';
   function fgHex(buf){
     var b=new Uint8Array(buf), s='';
     for(var i=0;i<b.length;i++) s+=('0'+b[i].toString(16)).slice(-2);
@@ -5525,6 +5526,448 @@ setTimeout(function(){
     });
   }
 })();
+</script>
+<script>
+/* 孕读陪伴 · GitHub Gist 加密自动同步（仅注入 GitHub Pages 家庭镜像版）
+ * 原理：把 syncPayload() 用同步密钥（PBKDF2 → AES-GCM 256）加密后，
+ *      存到用户自己的私有（secret）Gist；各设备打开页面自动拉取/上传。
+ *      不经过 WorkBuddy 云服务、不消耗资源点；Token 与同步密钥只存本机 localStorage。
+ * 依赖主脚本的全局：S / persist / syncPayload / hasSyncData / applyRemoteState /
+ *                  renderAll / setSyncPill / toast / openModal / closeModal / openSync / esc
+ */
+(function () {
+  var CFG_KEY = 'peidu_gist_sync_v1';
+  var FILE_NAME = 'peidu-sync.json';
+  var DESC = '孕读陪伴 · 加密自动同步（家庭私用）';
+  var AUTO_MS = 60000;
+  var _gistSyncing = null;
+  var _gistPending = false;
+  var _gistPushTimer = null;
+  var _gistApplying = false;
+  var _gistLastAutoAt = 0;
+  var gistUI = { text: '', tip: '' };
+
+  function gt(s) { return typeof s === 'string' ? s : ''; }
+  function gistEsc(s) { return typeof esc === 'function' ? esc(s) : String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function gistRand(n) {
+    var u = new Uint8Array(n);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(u);
+    else for (var i = 0; i < n; i++) u[i] = Math.floor(Math.random() * 256);
+    return u;
+  }
+  function gistB64(u8) {
+    var s = '';
+    for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function gistUnb64(str) {
+    str = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (str.length % 4) str += '=';
+    var bin = atob(str), u8 = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return u8;
+  }
+  function gistEnc(str) { return new TextEncoder().encode(str); }
+  function gistDec(u8) { return new TextDecoder().decode(u8); }
+  function gistTime(ts) {
+    if (!ts) return '尚未同步';
+    var d = new Date(ts);
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  /* ---------- 配置（只存本机） ---------- */
+  function gistCfg() {
+    try {
+      var c = JSON.parse(localStorage.getItem(CFG_KEY) || 'null');
+      if (c && c.enabled && c.token && c.gistId && c.key) return c;
+    } catch (e) {}
+    return null;
+  }
+  function gistSaveCfg(c) { try { localStorage.setItem(CFG_KEY, JSON.stringify(c)); } catch (e) {} }
+  function gistClearCfg() { try { localStorage.removeItem(CFG_KEY); } catch (e) {} }
+
+  /* ---------- 加密 ---------- */
+  function gistSubtle() { return (window.crypto && window.crypto.subtle && window.crypto.subtle.digest) ? window.crypto.subtle : null; }
+  function gistDeriveKey(keyStr, saltBytes) {
+    var subtle = gistSubtle();
+    return subtle.importKey('raw', gistEnc(String(keyStr)), 'PBKDF2', false, ['deriveKey']).then(function (base) {
+      return subtle.deriveKey({ name: 'PBKDF2', salt: saltBytes, iterations: 150000, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    });
+  }
+  function gistEncryptPayload(keyStr, obj, saltB64) {
+    var subtle = gistSubtle();
+    var salt = saltB64 ? gistUnb64(saltB64) : gistRand(16);
+    var iv = gistRand(12);
+    return gistDeriveKey(keyStr, salt).then(function (k) {
+      return subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, gistEnc(JSON.stringify(obj)));
+    }).then(function (ct) {
+      return { v: 1, alg: 'AES-GCM', salt: gistB64(salt), iv: gistB64(iv), ct: gistB64(new Uint8Array(ct)) };
+    });
+  }
+  function gistDecryptPayload(keyStr, enc) {
+    if (!enc || !enc.salt || !enc.iv || !enc.ct) return Promise.reject(new Error('云端同步内容格式不正确'));
+    var subtle = gistSubtle();
+    return gistDeriveKey(keyStr, gistUnb64(enc.salt)).then(function (k) {
+      return subtle.decrypt({ name: 'AES-GCM', iv: gistUnb64(enc.iv) }, k, gistUnb64(enc.ct));
+    }).then(function (pt) { return JSON.parse(gistDec(new Uint8Array(pt))); });
+  }
+
+  /* ---------- GitHub API ---------- */
+  function gistApi(method, p, body, token) {
+    return fetch('https://api.github.com' + p, {
+      method: method,
+      cache: 'no-store',
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'X-GitHub-Api-Version': '2022-11-28'
+      },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var j = {};
+        try { j = text ? JSON.parse(text) : {}; } catch (e) {}
+        if (!res.ok) {
+          var err = new Error((j && j.message) || ('HTTP ' + res.status));
+          err.status = res.status;
+          throw err;
+        }
+        return j;
+      });
+    });
+  }
+  function gistErrText(e) {
+    var st = e && e.status;
+    if (st === 401) return 'Token 无效或已过期，请重新生成';
+    if (st === 403) return 'Token 权限不足或触发限额（需 Gists 读写）';
+    if (st === 404) return 'Token 无 Gists 权限，或云端同步不存在';
+    if (st === 422) return 'Token 权限不足（需 Gists 读写）';
+    if (e && e.name === 'OperationError') return '同步密钥不匹配，无法解密';
+    if (e && /Failed to fetch|NetworkError|Load failed/i.test(e.message || '')) return '网络不可用，稍后自动重试';
+    return (e && e.message) || '同步失败';
+  }
+
+  /* ---------- 状态 ---------- */
+  function gistStatusTip(cfg) {
+    if (gistUI.tip) return gistUI.tip;
+    if (cfg && cfg.lastError) return '上次同步失败：' + cfg.lastError + '（会自动重试）';
+    if (cfg && cfg.lastSyncAt) return '已开启 · 上次同步 ' + gistTime(cfg.lastSyncAt);
+    return '已开启 · 等待首次同步';
+  }
+  function gistSetStatus(text, cls, tip) {
+    gistUI.tip = tip || '';
+    var cfg = gistCfg();
+    var stEl = document.getElementById('gistStatus');
+    if (stEl) {
+      stEl.textContent = gistStatusTip(cfg);
+      stEl.style.color = (cls === 'sync-err') ? '#A64B3C' : 'var(--green-d)';
+    }
+    if (typeof setSyncPill === 'function') {
+      try { setSyncPill(text, cls || ''); } catch (e) {}
+    }
+    var stEl2 = document.getElementById('gistStatus2');
+    if (stEl2) stEl2.textContent = gistStatusTip(cfg);
+  }
+
+  /* ---------- 同步主流程 ---------- */
+  function gistSyncNow(mode) {
+    mode = mode || 'auto';
+    var cfg = gistCfg();
+    if (!cfg) { if (mode === 'manual') toast('请先设置自动同步'); return Promise.resolve(); }
+    if (_gistSyncing) { if (mode === 'manual') _gistPending = true; return _gistSyncing; }
+    if (!gistSubtle() || typeof TextEncoder !== 'function') {
+      if (mode === 'manual') toast('当前浏览器不支持加密同步，请用系统浏览器打开');
+      return Promise.resolve();
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (gistUI.tip !== '当前无网络，稍后自动重试') gistSetStatus('离线', 'sync-err', '当前无网络，稍后自动重试');
+      return Promise.resolve();
+    }
+    if (mode === 'manual') gistSetStatus('同步中', 'sync-busy', '正在同步…');
+    _gistSyncing = (function () {
+      var pulled = false, pushed = false;
+      return gistApi('GET', '/gists/' + encodeURIComponent(cfg.gistId) + '?t=' + Date.now(), null, cfg.token).then(function (g) {
+        var f = g && g.files && g.files[FILE_NAME];
+        var content = f && f.content ? String(f.content) : '';
+        var remote = null;
+        if (content) {
+          var enc;
+          try { enc = JSON.parse(content); } catch (e) { enc = null; }
+          if (enc) {
+            return gistDecryptPayload(cfg.key, enc).then(function (st) { remote = st; return st; }, function (e) {
+              var err = new Error(gistErrText(e)); err.status = e && e.status; err.decrypt = true; throw err;
+            });
+          }
+        }
+        return remote;
+      }).then(function (remote) {
+        var rUp = (remote && Number(remote.updatedAt || 0)) || 0;
+        var lUp = Number(S.updatedAt || 0);
+        var remoteHasData = remote && (typeof hasSyncData === 'function' ? hasSyncData(remote) : true);
+        if (remote && remoteHasData && (mode === 'join' || rUp > lUp)) {
+          _gistApplying = true;
+          try {
+            applyRemoteState(remote);
+          } finally { _gistApplying = false; }
+          pulled = true;
+          cfg.lastSyncAt = Date.now();
+          cfg.lastRemoteUpdatedAt = rUp;
+          cfg.lastError = '';
+          gistSaveCfg(cfg);
+          gistUI.tip = '';
+          gistSetStatus('已同步', 'sync-ok', '已同步最新进度 · ' + gistTime(cfg.lastSyncAt));
+          if (mode === 'manual' || mode === 'join') toast('已同步最新进度');
+          renderGistSection();
+          return { action: 'pulled' };
+        }
+        if (!remote || lUp > rUp) {
+          gistSetStatus('同步中', 'sync-busy', '正在上传…');
+          var payload = syncPayload();
+          return gistEncryptPayload(cfg.key, payload, null).then(function (encOut) {
+            var body = { files: {} };
+            body.files[FILE_NAME] = { content: JSON.stringify(encOut) };
+            return gistApi('PATCH', '/gists/' + encodeURIComponent(cfg.gistId), body, cfg.token);
+          }).then(function () {
+            pushed = true;
+            cfg.lastSyncAt = Date.now();
+            cfg.lastRemoteUpdatedAt = lUp;
+            cfg.lastError = '';
+            gistSaveCfg(cfg);
+            gistUI.tip = '';
+            gistSetStatus('已同步', 'sync-ok', '已同步 · ' + gistTime(cfg.lastSyncAt));
+            if (mode === 'manual' || mode === 'join') toast('已同步到云端');
+            renderGistSection();
+            return { action: 'pushed' };
+          });
+        }
+        cfg.lastSyncAt = Date.now();
+        cfg.lastError = '';
+        gistSaveCfg(cfg);
+        gistUI.tip = '';
+        gistSetStatus('已同步', 'sync-ok', '已是最新 · ' + gistTime(cfg.lastSyncAt));
+        if (mode === 'manual') toast('已是最新');
+        renderGistSection();
+        return { action: 'none' };
+      }).catch(function (e) {
+        var msg = gistErrText(e);
+        cfg.lastError = msg;
+        gistSaveCfg(cfg);
+        gistUI.tip = msg;
+        gistSetStatus('同步失败', 'sync-err', msg);
+        renderGistSection();
+        if (mode === 'manual' || mode === 'join') toast('同步失败：' + msg);
+        return { action: 'error', error: msg };
+      }).then(function (r) {
+        _gistSyncing = null;
+        if (_gistPending) { _gistPending = false; setTimeout(function () { gistSyncNow('auto'); }, 800); }
+        return r;
+      });
+    })();
+    return _gistSyncing;
+  }
+
+  function gistSchedulePush() {
+    if (_gistApplying || !gistCfg()) return;
+    if (_gistPushTimer) clearTimeout(_gistPushTimer);
+    _gistPushTimer = setTimeout(function () { _gistPushTimer = null; gistSyncNow('auto'); }, 2500);
+  }
+  function gistAutoThrottled() {
+    var now = Date.now();
+    if (now - _gistLastAutoAt < 12000) return;
+    _gistLastAutoAt = now;
+    gistSyncNow('auto');
+  }
+
+  /* ---------- 界面 ---------- */
+  function gistInner() {
+    var cfg = gistCfg();
+    var head = '<div style="font-weight:600;color:var(--green-d);font-size:14px;margin-bottom:6px">自动同步（免手动）</div>';
+    if (!cfg) {
+      return head +
+        '<div class="tiny" style="line-height:1.8">开启后：打卡、阅读进度、心语、备忘会自动加密上传到你的私有 Gist；其他设备打开同一网址会自动拉取最新进度，不用再发同步包。</div>' +
+        '<button class="btn-main" style="width:100%;margin-top:8px" onclick="gistOpenSetup()">设置自动同步（GitHub 加密云同步）</button>';
+    }
+    var st = gistStatusTip(cfg);
+    return head +
+      '<div class="tiny" style="line-height:1.8">自动同步已开启（进度加密后保存在你的私有 Gist；其他设备打开本页会自动拉取最新进度）。</div>' +
+      '<div id="gistStatus" class="tiny" style="margin-top:6px;line-height:1.7;color:' + (cfg.lastError ? '#A64B3C' : 'var(--green-d)') + '">' + gistEsc(st) + '</div>' +
+      '<div class="actions" style="grid-template-columns:1fr 1fr;margin-top:8px">' +
+        '<button class="btn-main" onclick="gistSyncNow(\'manual\')">立即同步</button>' +
+        '<button onclick="gistOpenSetup()">配对码 / 设置</button>' +
+      '</div>';
+  }
+  function gistSyncHtml() {
+    return '<div id="gistSyncBox" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">' + gistInner() + '</div>';
+  }
+  function renderGistSection() {
+    var box = document.getElementById('gistSyncBox');
+    if (box) box.innerHTML = gistInner();
+  }
+  function gistGenKey() {
+    var A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    var u = gistRand(20), s = '';
+    for (var i = 0; i < 20; i++) { if (i && i % 4 === 0) s += '-'; s += A[u[i] % A.length]; }
+    return s;
+  }
+  function gistCopyStr(s, okMsg) {
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = s; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        toast(ok ? okMsg : '复制失败，请长按选择复制');
+      } catch (e) { toast('复制失败，请长按选择复制'); }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(s).then(function () { toast(okMsg); }, fallback);
+    } else fallback();
+  }
+  function gistPairCode() {
+    var cfg = gistCfg();
+    if (!cfg) return '';
+    return 'PDG1:' + gistB64(gistEnc(JSON.stringify({ g: cfg.gistId, t: cfg.token, k: cfg.key })));
+  }
+  function gistCopyKey() {
+    var el = document.getElementById('gistKeyInput');
+    if (el) gistCopyStr(el.value, '同步密钥已复制');
+  }
+  function gistCopyPair() {
+    var code = gistPairCode();
+    if (!code) { toast('请先开启自动同步'); return; }
+    gistCopyStr(code, '配对码已复制，请只发给家人设备');
+  }
+  function gistJoinPair() {
+    var el = document.getElementById('gistPairInput') || document.getElementById('gistPairInput2');
+    var v = (el && el.value || '').trim();
+    if (!/^PDG1:/.test(v)) { toast('配对码格式不对（应以 PDG1: 开头）'); return; }
+    var o;
+    try { o = JSON.parse(gistDec(gistUnb64(v.slice(5)))); } catch (e) { o = null; }
+    if (!o || !o.g || !o.t || !o.k) { toast('配对码无效或已损坏'); return; }
+    var cfg = { enabled: true, token: String(o.t), gistId: String(o.g), key: String(o.k), createdAt: Date.now(), lastSyncAt: 0, lastRemoteUpdatedAt: 0, lastError: '' };
+    gistSaveCfg(cfg);
+    gistUI.tip = '';
+    toast('配对成功，正在同步…');
+    try { closeModal(); } catch (e) {}
+    gistSyncNow('join').then(function () { if (typeof openSync === 'function') { try { openSync(); } catch (e) {} } });
+  }
+  function gistUpdateToken() {
+    var el = document.getElementById('gistNewTokenInput');
+    var tok = ((el && el.value) || '').trim();
+    if (!/^(github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)$/.test(tok)) { toast('Token 格式不对（应为 github_pat_ 开头）'); return; }
+    var cfg = gistCfg();
+    if (!cfg) { toast('请先开启自动同步'); return; }
+    cfg.token = tok; cfg.lastError = ''; cfg.lastSyncAt = 0;
+    gistSaveCfg(cfg); gistUI.tip = '';
+    toast('Token 已更新，正在同步…');
+    try { closeModal(); } catch (e) {}
+    gistSyncNow('manual').then(function () { if (typeof openSync === 'function') { try { openSync(); } catch (e) {} } });
+  }
+  function gistDisable() {
+    gistClearCfg();
+    gistUI.tip = '';
+    if (typeof setSyncPill === 'function') { try { setSyncPill('离线', ''); } catch (e) {} }
+    try { closeModal(); } catch (e) {}
+    toast('已断开自动同步（本机进度保留，云端加密数据未删除）');
+  }
+  function gistOpenSetup() {
+    var cfg = gistCfg(), body = '';
+    if (cfg) {
+      body += '<div class="tiny" style="line-height:1.9">自动同步已开启：<b>' + gistEsc(gistStatusTip(cfg)) + '</b></div>' +
+        '<div class="tiny" style="margin-top:8px;line-height:1.8">在另一台设备打开同一网址后，进入「同步 → 设置自动同步」，粘贴下面这串「配对码」即可自动同步。配对码包含 Token 与同步密钥，<b>只发给家人，不要发到公开群</b>。</div>' +
+        '<button class="btn-main" style="width:100%;margin-top:10px" onclick="gistCopyPair()">复制配对码（发给另一台设备）</button>' +
+        '<div class="tiny" style="margin-top:14px;padding-top:10px;border-top:1px solid var(--line);line-height:1.8">更换 Token（过期或重新生成后填这里，其他都不用改）：</div>' +
+        '<div style="display:flex;gap:6px;margin-top:6px"><input id="gistNewTokenInput" type="password" placeholder="新的 github_pat_..." style="flex:1"><button onclick="gistUpdateToken()" style="white-space:nowrap">更新</button></div>' +
+        '<div class="tiny" style="margin-top:14px;padding-top:10px;border-top:1px solid var(--line);line-height:1.8">或粘贴新的配对码重新连接：</div>' +
+        '<div style="display:flex;gap:6px;margin-top:6px"><input id="gistPairInput2" placeholder="粘贴新的配对码 PDG1:..." style="flex:1"><button onclick="gistJoinPair()" style="white-space:nowrap">重连</button></div>' +
+        '<button class="btn-quiet" style="width:100%;margin-top:14px;color:#A64B3C" onclick="gistDisable()">断开自动同步（本机进度保留）</button>';
+      openModal('自动同步设置', body, '关闭', function () { closeModal(); });
+      return;
+    }
+    var gen = gistGenKey();
+    body += '<div class="tiny" style="line-height:1.8">自动同步会把进度<b>加密</b>后存到你自己的 GitHub 私有 Gist，不经过任何按量计费的云服务。第一次在这台设备开启需要：</div>' +
+      '<div class="tiny" style="margin-top:6px;line-height:1.8">① 一个 GitHub 细粒度 Token，权限只勾 <b>Gists：Read and write</b>；<br>② 一个同步密钥（下面已自动生成，其他设备要填同一个）。</div>' +
+      '<div class="tiny" style="margin-top:10px;font-weight:600">GitHub Token</div>' +
+      '<input id="gistTokenInput" type="password" placeholder="github_pat_..." autocomplete="off" style="width:100%;margin-top:4px">' +
+      '<div class="tiny" style="margin-top:10px;font-weight:600">同步密钥（自动生成，可改）</div>' +
+      '<div style="display:flex;gap:6px;margin-top:4px"><input id="gistKeyInput" value="' + gen + '" style="flex:1"><button onclick="gistCopyKey()" style="white-space:nowrap">复制</button></div>' +
+      '<button id="gistCreateBtn" class="btn-main" style="width:100%;margin-top:10px" onclick="gistCreate()">创建加密同步</button>' +
+      '<div class="tiny" style="margin-top:14px;padding-top:10px;border-top:1px solid var(--line);line-height:1.8">已经在别的设备开启过？在那边点「复制配对码」，然后在这里粘贴：</div>' +
+      '<div style="display:flex;gap:6px;margin-top:6px"><input id="gistPairInput" placeholder="PDG1:..." style="flex:1"><button onclick="gistJoinPair()" style="white-space:nowrap">连接</button></div>';
+    openModal('设置自动同步', body, '关闭', function () { closeModal(); });
+  }
+  function gistCreate() {
+    var tokEl = document.getElementById('gistTokenInput'), keyEl = document.getElementById('gistKeyInput');
+    var tok = ((tokEl && tokEl.value) || '').trim();
+    var key = ((keyEl && keyEl.value) || '').trim();
+    if (!/^(github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)$/.test(tok)) { toast('Token 格式不对（应为 github_pat_ 开头）'); return; }
+    if (key.length < 8) { toast('同步密钥至少 8 位'); return; }
+    if (!gistSubtle() || typeof TextEncoder !== 'function') { toast('当前浏览器不支持加密同步，请用系统浏览器打开'); return; }
+    var btn = document.getElementById('gistCreateBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '正在创建…'; }
+    var payload = syncPayload();
+    gistEncryptPayload(key, payload, null).then(function (enc) {
+      var body = { description: DESC, public: false, files: {} };
+      body.files[FILE_NAME] = { content: JSON.stringify(enc) };
+      return gistApi('POST', '/gists', body, tok);
+    }).then(function (g) {
+      if (!g || !g.id) throw new Error('创建返回异常');
+      var cfg = { enabled: true, token: tok, gistId: g.id, key: key, createdAt: Date.now(), lastSyncAt: Date.now(), lastRemoteUpdatedAt: Number(S.updatedAt || 0), lastError: '' };
+      gistSaveCfg(cfg);
+      gistUI.tip = '';
+      gistSetStatus('已同步', 'sync-ok', '已创建并上传 · ' + gistTime(Date.now()));
+      toast('已开启自动同步');
+      try { closeModal(); } catch (e) {}
+      if (typeof openSync === 'function') { try { openSync(); } catch (e) {} }
+    }).catch(function (e) {
+      if (btn) { btn.disabled = false; btn.textContent = '创建加密同步'; }
+      toast('创建失败：' + gistErrText(e));
+    });
+  }
+
+  /* ---------- 挂到全局（供 onclick 调用） ---------- */
+  window.gistSyncNow = gistSyncNow;
+  window.gistSyncHtml = gistSyncHtml;
+  window.gistOpenSetup = gistOpenSetup;
+  window.gistCreate = gistCreate;
+  window.gistJoinPair = gistJoinPair;
+  window.gistCopyKey = gistCopyKey;
+  window.gistCopyPair = gistCopyPair;
+  window.gistDisable = gistDisable;
+  window.gistUpdateToken = gistUpdateToken;
+  window.gistAutoThrottled = gistAutoThrottled;
+
+  /* ---------- 挂钩本机保存：本地一改，2.5 秒后自动上传 ---------- */
+  try {
+    if (typeof persist === 'function') {
+      var _origPersist = persist;
+      persist = function () {
+        _origPersist.apply(this, arguments);
+        if (!_gistApplying && gistCfg()) gistSchedulePush();
+      };
+    }
+  } catch (e) {}
+
+  /* ---------- 自动轮询：每 60 秒 + 回到前台/聚焦时 ---------- */
+  try {
+    setInterval(function () {
+      if (!document.hidden && gistCfg()) gistSyncNow('auto');
+    }, AUTO_MS);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && gistCfg()) gistAutoThrottled();
+    });
+    window.addEventListener('focus', function () {
+      if (gistCfg()) gistAutoThrottled();
+    });
+    setTimeout(function () {
+      if (gistCfg()) gistSyncNow('auto');
+    }, 1500);
+  } catch (e) {}
+})();
+
 </script>
 </body>
 </html>
